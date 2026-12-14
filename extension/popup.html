@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="stylesheet" href="popup.css" />
+    <title>风铃</title>
+  </head>
+  <body data-mode="loading">
+    <header class="mast">
+      <div class="breeze" aria-hidden="true"></div>
+      <div class="identity">
+        <strong>风铃</strong><span id="mode" role="status">读取中</span>
+      </div>
+      <img class="chime" src="art/chime.png" alt="" width="118" height="118" />
+      <div class="metric" id="summary" aria-live="polite">
+        <strong id="count">—</strong>
+        <span>次拦截<small>近 2 分钟</small></span>
+      </div>
+      <div class="site">
+        <i class="symbol globe" aria-hidden="true"></i>
+        <h1 id="site">当前页面</h1>
+      </div>
+    </header>
+    <main>
+      <button id="report" class="diagnose">
+        <i class="symbol pulse" aria-hidden="true"></i><span>此页面不正常</span
+        ><i class="symbol arrow" aria-hidden="true"></i>
+      </button>
+      <button id="confirm" hidden>页面已恢复，保留这条例外</button>
+      <div class="pair">
+        <button id="page">
+          <i class="symbol page" aria-hidden="true"></i
+          ><span>在此页面暂停</span>
+        </button>
+        <button id="website">
+          <i class="symbol site-icon" aria-hidden="true"></i
+          ><span>在此网站暂停</span>
+        </button>
+      </div>
+      <p id="note" role="status"></p>
+    </main>
+    <footer>
+      <div class="local">
+        <strong id="connection">连接本地服务中</strong
+        ><span id="learning" role="status"></span>
+      </div>
+      <button id="desktop">
+        桌面记录<i class="symbol outbound" aria-hidden="true"></i>
+      </button>
+    </footer>
+    <script src="popup.js" type="module"></script>
+  </body>
+</html>

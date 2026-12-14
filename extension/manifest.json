@@ -1,0 +1,62 @@
+{
+  "manifest_version": 3,
+  "name": "风铃",
+  "version": "0.1.7",
+  "minimum_chrome_version": "145",
+  "description": "在本地学习站点上报模式，拦截广告和非必要追踪，按页面诊断误拦。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAueOG0QmstBxTg6u8XQACKDbALYBkAfAkdVN17DmCtmc4TWCtuTri9s5s49jQngeYqp4oFT7OjCBd72VSwpMXmYQCWHeRgNLxXihklq6kczbIKA7hJGeZQMjSK6Br2We4Ox3NUYUluq2Cwtfz3ioypKFMoIqVCIO6yArVY3e6ga1L5ziOkXLZhvwfbJefpDlRkIJyaW6Db232s6m4902uwFfXt6+P3d55F+Ut8qOneDLLGlUofPblBOwhuZqbPwJ46NO1H8j/TcgrH96aA8++VNAo3R58U2csgWMghSrw/8SeaEFZt21r4C0GlMsZnbC9UHn+yVkd9Tz6qGsr1vsp6QIDAQAB",
+  "permissions": [
+    "declarativeNetRequest",
+    "declarativeNetRequestFeedback",
+    "webRequest",
+    "webNavigation",
+    "tabs",
+    "storage",
+    "alarms",
+    "nativeMessaging",
+    "scripting",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "content_scripts": [
+    { "matches": ["http://*/*", "https://*/*"], "js": ["response-relay.js"], "run_at": "document_start", "all_frames": true },
+    { "matches": ["http://*/*", "https://*/*"], "js": ["response-main.js"], "run_at": "document_start", "all_frames": true, "world": "MAIN" }
+  ],
+  "background": {
+    "service_worker": "worker.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "风铃",
+    "default_icon": {
+      "16": "art/icon-16.png",
+      "19": "art/icon-19.png",
+      "24": "art/icon-24.png",
+      "32": "art/icon-32.png",
+      "38": "art/icon-38.png",
+      "48": "art/icon-48.png"
+    }
+  },
+  "declarative_net_request": {
+    "rule_resources": [
+      {
+        "id": "known",
+        "enabled": true,
+        "path": "known.json"
+      }
+    ]
+  },
+  "incognito": "not_allowed",
+  "short_name": "风铃",
+  "icons": {
+    "16": "art/icon-16.png",
+    "32": "art/icon-32.png",
+    "48": "art/icon-48.png",
+    "64": "art/icon-64.png",
+    "128": "art/icon-128.png"
+  }
+}

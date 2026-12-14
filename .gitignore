@@ -1,0 +1,50 @@
+# Local credentials, environment overrides and signing material
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.mobileprovision
+secrets/
+
+# Local browser profiles, extension caches and native host registrations
+**/_metadata/
+**/NativeMessagingHosts/
+local.tracequiet.host.json
+native-launch
+chrome-profile/
+user-data/
+
+# SQLite history, backups and local diagnostics
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.backup
+*.log
+*.har
+review.lock
+
+# Generated applications and development environments
+*.app/
+*.xcuserstate
+xcuserdata/
+DerivedData/
+.build/
+build/
+dist/
+runtime/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+*.zip
+.DS_Store
+.idea/
+.vscode/
