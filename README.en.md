@@ -1,10 +1,10 @@
 # Windbell · 风铃
 
-[简体中文](README.md) · **English**　[Install](#install) · [Privacy](#privacy) · [Fix a broken page](#fix-a-broken-page) · [Development](#development)
+[简体中文](README.md) · **English**　[Install](#install) · [Choose a provider](#choose-a-provider) · [Privacy](#privacy) · [Fix a broken page](#fix-a-broken-page) · [Development](#development)
 
 Windbell is a Chrome privacy extension with a macOS menu bar app. It blocks known advertising and tracking requests in Chrome. Optional AI classification helps it recognize site-specific analytics, session replay and diagnostic traffic as you browse.
 
-**Built-in rules work immediately. Cloud learning is off by default.** With learning enabled, Windbell classifies redacted samples after a request succeeds. It applies the decision to future requests automatically. Pages never wait for a model response.
+**Built-in rules work immediately. Cloud learning is off by default.** With learning enabled, you can choose OpenAI or TypeSafe AI. Windbell classifies redacted samples after a request succeeds and applies the decision to future requests automatically. Pages never wait for a model response.
 
 ![Windbell’s Mac dashboard shows an hour of blocked requests. The Chrome popup shows the last two minutes on the current page and offers pause controls.](docs/images/overview.png)
 
@@ -32,21 +32,37 @@ You need **macOS 13+, Google Chrome 145+, Python 3.10+** and a Swift toolchain. 
 
 Close the window to keep Windbell in the menu bar. Select **打开风铃** to reopen it. Even after you quit the Mac app, Chrome continues to enforce rules and starts the local service on demand.
 
-### Enable AI learning (optional)
+### Choose a provider
 
-1. Set `OPENAI_API_KEY` in your local login environment. Windbell reuses an existing key. This check prints only the detection result.
+Open Windbell from the menu bar and go to **模型设置** (Model settings) → **服务商** (Provider). Built-in rules work without an API key. For AI features, set only the environment variable for your chosen provider. Windbell has no key entry field.
 
-   ```bash
-   /bin/zsh -lc 'if [[ -n "$OPENAI_API_KEY" ]]; then echo OK; else echo MISSING; fi'
-   ```
+| Provider | Decision model | Environment variable | API |
+| --- | --- | --- | --- |
+| OpenAI (default) | `gpt-6-luna` | `OPENAI_API_KEY` | [Decisions](https://developers.openai.com/api/docs/guides/decisions) |
+| TypeSafe AI | `jev-1.16.0` | `TYPESAFE_API_KEY` | [System One](https://docs.typesafe.ai/api/system-one) |
 
-2. Open **模型设置** (Model settings) and click **用合成样本验证连接** (Test with synthetic data). Once the test succeeds, enable **自主学习与异常诊断** (Learning and diagnosis). The test, classification and diagnosis use your OpenAI API account and may incur charges.
-3. Optionally enable **向模型提供脱敏接口上下文** (Share redacted endpoint context). Review the additional fields under [Privacy](#privacy).
+1. Set the variable in your local login environment. Windbell checks the process environment first, then your login zsh if the variable is missing. It reuses an existing key.
+2. Choose a provider and look for **已检测到** (Detected). Click **用合成样本验证连接** (Test with synthetic data) and check the returned model name. The test sends only a built-in fictional sample.
+3. Enable **自主学习与异常诊断** (Learning and diagnosis). Before enabling **向模型提供脱敏接口上下文** (Share redacted endpoint context), review the additional fields under [Privacy](#privacy). The test, classification and diagnosis may incur API charges.
+
+**Switching takes effect immediately.** If learning is on, the new provider will receive queued and future samples at your current redaction level. Turn learning off first if you only want to test another model. Windbell never switches providers automatically on failure. Existing decisions keep their original expiry dates. Upgrades from the single-provider version retain OpenAI.
 
 <details>
-<summary>See the model settings and 15-day cache</summary>
+<summary>Check which credentials Windbell can detect</summary>
 
-<p align="center"><img src="docs/images/settings.png" width="610" alt="Learning is on, extra endpoint context is off, and new decisions are valid for 15 days."></p>
+From the project directory, run the following checks. They print only the detection status. Use the in-app test to verify the key and model access.
+
+```bash
+/bin/sh host/with-environment.sh openai --check && echo OK || echo MISSING
+/bin/sh host/with-environment.sh typesafe --check && echo OK || echo MISSING
+```
+
+</details>
+
+<details>
+<summary>See a successful TypeSafe AI test and the 15-day cache setting</summary>
+
+<p align="center"><img src="docs/images/settings.png" width="660" alt="TypeSafe AI is selected. Windbell has detected the environment variable and received a decision from Jev 1.16 for a synthetic sample."></p>
 
 </details>
 
@@ -58,14 +74,16 @@ A note editor might send frequent `204 No Content` responses for both autosaves 
 
 1. **Chrome checks rules first.** Manifest V3 `declarativeNetRequest` enforces both built-in and learned rules. An unfamiliar request can reach its destination before Windbell learns about it.
 2. **The extension groups observations.** It combines successful requests by top-level site, destination origin, path, method and resource type. A `204` or a known response size of at most 128 bytes counts as small. Responses observed to exceed 4 KiB are excluded from classification. A short response alone does not establish tracking.
-3. **The local host asks for a classification.** When enabled, the Python host sends up to 12 candidates per batch to `gpt-6-luna` through the OpenAI Decisions API. Local code maps the returned categories to exact-path blocks, allowed requests or further observation. [Classifier](host/model.py) · [Rule generation](extension/features.js)
+3. **The local host asks for a classification.** The Python host sends up to 12 candidates per batch to the selected model. Local code maps the returned categories to exact-path blocks, allowed requests or further observation. **模型决策** (Model decisions) shows which model handled each call. [Classifier](host/model.py) · [Rule generation](extension/features.js)
 4. **Decisions are reused.** Blocks, allows, observations and large-response exclusions are cached for **15 days** by default. New decisions can last 1–365 days. An expired block stays active until the next match triggers a new assessment and it succeeds. Other expired entries are sampled again after the next successful response.
+
+**How Windbell handles uncertainty with Jev.** Windbell pins [Jev 1.16](https://docs.typesafe.ai/models). A block requires the top category to be optional and the combined probability of analytics, advertising, session replay and diagnostics to reach 90%. Suspected telemetry below that threshold stays under observation. For recovery, Jev assesses each candidate independently. Windbell trials up to three rules scoring at least 60%, highest first. These thresholds are Windbell policy. Accuracy varies by site.
 
 A rule covers all query strings and request body variants within its scope. This can affect unrelated operations that share an endpoint. Dynamic paths, encrypted payloads and WebSocket messages also limit classification.
 
 ## Privacy
 
-| Mode | On your device | Sent to OpenAI |
+| Mode | On your device | Sent to the selected provider |
 | --- | --- | --- |
 | Default | Enforce rules and record candidate features and block events | No automatic model calls. The manual connection test sends a built-in synthetic sample |
 | Learning enabled | Group samples and cache decisions | Sample IDs, same-host flags, methods, resource types, size categories, counts, field categories from a fixed vocabulary and statistics for the same recipient |
@@ -78,7 +96,7 @@ The extension extracts field names from query strings and supported request bodi
 {"saved": "*", "items": [{"id": "*", "title": "*"}]}
 ```
 
-Model inputs exclude cookies, authorization headers, query values, raw request and response bodies, page text and screenshots. **Hostnames, paths and field names may still reveal business context.** Enable additional context only when appropriate. [Redaction code](host/store.py) · [Decisions API](https://developers.openai.com/api/docs/guides/decisions)
+Model inputs exclude website cookies, website authorization headers, query values, raw request and response bodies, page text and screenshots. **Hostnames, paths and field names may still reveal business context.** Enable additional context only when appropriate. Both providers use the same [local redaction code](host/store.py). The host uses your API key only for authentication with the selected service. The extension and SQLite never store it. Cloud retention depends on your provider and account settings.
 
 - The extension requests access to HTTP and HTTPS sites to observe requests, extract response structures and apply rules. It counts page elements only during diagnosis. Incognito mode is disabled. [Permission list](extension/manifest.json)
 - Chrome starts the Python host on demand via Native Messaging. Chrome stores rules, exceptions and queued batches. SQLite stores site names, endpoint paths, block events and decision receipts locally.
@@ -122,12 +140,13 @@ python3 -m unittest discover -s tests -v
 <details>
 <summary>Run the Chrome for Testing integration test with live model calls</summary>
 
-Install Chrome for Testing 145+ and substitute its executable path below. The test uses a temporary browser profile, an isolated SQLite database and a loopback HTTP server. Synthetic traffic exercises tracking prevention, autosave, pause and resume, diagnosis and offline blocking.
+Install Chrome for Testing 145+ and substitute its executable path below. This example tests TypeSafe AI. To test OpenAI, replace `--provider typesafe` with `--provider openai`. The test uses a temporary browser profile, an isolated SQLite database and a loopback HTTP server. Synthetic traffic exercises tracking prevention, autosave, pause and resume, diagnosis and offline blocking.
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt websocket-client
-.venv/bin/python tests/browser_smoke.py --browser "/path/to/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+.venv/bin/python tests/browser_smoke.py --provider typesafe \
+  --browser "/path/to/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
 ```
 
 </details>
@@ -136,7 +155,7 @@ python3 -m venv .venv
 
 - **Update** — Run `git pull --ff-only` and `bash ./安装.command` in the checkout, then reload Windbell at `chrome://extensions`. Quit the running Mac app from the menu bar and reopen it.
 - **本地服务未就绪 (Local service unavailable)** — Check the loaded extension directory and `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/local.tracequiet.host.json`. The manifest’s `key` is the public key that keeps the extension ID stable. The installer uses it to register the allowed extension origin. [Chrome documentation](https://developer.chrome.com/docs/extensions/reference/manifest/key)
-- **云端学习暂缓 (Cloud learning delayed)** — See **模型决策** (Model decisions) for the failure and retry status. Existing rules remain active while the service recovers.
+- **云端学习暂缓 (Cloud learning delayed)** — Check **模型决策** (Model decisions) for the model and reason for the delay. For HTTP 429, check the selected account’s quota and rate limits. Windbell retries later and keeps existing rules active.
 - **Uninstall** — Remove the extension in Chrome, quit the menu bar app and remove the native host registration file above. To erase local history and settings, also delete `~/Library/Application Support/TraceQuiet`.
 
 ## License

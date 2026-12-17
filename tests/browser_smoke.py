@@ -1,4 +1,4 @@
-"""Opt-in end-to-end test with a temporary Chrome for Testing profile, synthetic data and live OpenAI calls."""
+"""Opt-in Chrome for Testing integration with synthetic data and a single live provider."""
 
 import argparse
 import base64
@@ -20,9 +20,10 @@ import websocket
 APP = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(APP / "host"))
 import register
+from model import KEYS, MODELS
 
 
-def run(app, browser, scratch):
+def run(app, browser, scratch, provider):
     appdir = scratch / "host-app"
     profile = scratch / "chrome"
     appdir.mkdir(exist_ok=True)
@@ -35,6 +36,7 @@ def run(app, browser, scratch):
         Path(os.environ.get("TRACEQUIET_QA_PYTHON", sys.executable)),
     )
     env = os.environ.copy()
+    env.pop(KEYS["typesafe" if provider == "openai" else "openai"], None)
     env["TRACEQUIET_DATA"] = str(scratch / "integration-db")
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     p = subprocess.Popen(
@@ -57,7 +59,7 @@ def run(app, browser, scratch):
         stderr=subprocess.DEVNULL,
     )
     try:
-        for i in range(70):
+        for _ in range(70):
             try:
                 port = (profile / "DevToolsActivePort").read_text().splitlines()[0]
                 targets = json.load(
@@ -80,7 +82,7 @@ def run(app, browser, scratch):
             if w.js("typeof chrome.runtime?.sendNativeMessage") == "function":
                 break
             time.sleep(0.1)
-        test(w, page, port, scratch, profile)
+        test(w, page, port, scratch, profile, provider)
     finally:
         p.terminate()
         p.wait(timeout=15)
@@ -121,7 +123,7 @@ def until(f, timeout=30):
     raise TimeoutError(str(f))
 
 
-def test(w, page, port, scratch, profile):
+def test(w, page, port, scratch, profile, provider):
     counts = Counter()
 
     class Serve(BaseHTTPRequestHandler):
@@ -165,6 +167,7 @@ def test(w, page, port, scratch, profile):
     response = w.js('chrome.runtime.sendNativeMessage("local.tracequiet.host",{op:"sync"})')
     assert "error" not in response, response
     db = sqlite3.connect(scratch / "integration-db/history.sqlite3")
+    db.execute("INSERT OR REPLACE INTO config VALUES('provider',?)", (provider,))
     db.execute("INSERT OR REPLACE INTO config VALUES('cloud','1')")
     db.execute("INSERT OR REPLACE INTO config VALUES('detailed','1')")
     db.execute("DELETE FROM endpoints")
@@ -327,7 +330,7 @@ def test(w, page, port, scratch, profile):
         "PASS real fetch and XHR response values masked, large known and unknown-length JSON filtered",
         flush=True,
     )
-    for i in range(4):
+    for _ in range(4):
         assert fetch("/telemetry/ui", "track") == 204
         assert fetch("/auto/save", "save") == 204
     until(lambda: blocked_by("/telemetry/ui"), 105)
@@ -336,7 +339,7 @@ def test(w, page, port, scratch, profile):
     assert fetch("/telemetry/ui-subpath", "save") == 204
     assert fetch("/auto/save", "save") == 204 and counts["/auto/save"] == 5
     print(
-        "PASS actual SDK learned, blocked at network, autosave survived", dict(counts), flush=True
+        "PASS", MODELS[provider], "blocked at network, autosave survived", dict(counts), flush=True
     )
     pop.js("document.querySelector('#page').click()")
     until(lambda: pop.js("document.querySelector('#page span').textContent") == "恢复此页面")
@@ -350,16 +353,17 @@ def test(w, page, port, scratch, profile):
     assert action("pause", scope="site")["sitePaused"] and fetch("/telemetry/ui", "track") == 204
     assert not action("pause", scope="site")["sitePaused"] and fetch("/telemetry/ui", "track") == 0
     print("PASS page pause, reload, navigation expiry, site pause and resume", flush=True)
-    # Isolated false-positive fixture. The diagnosis model and subsequent exception path are real.
+    # A learned block always has a TTL. Without it, a successful trial response can
+    # remove the fixture before Chrome has checked the page for recovery.
     from urllib.parse import urlparse
 
     p = urlparse(url)
     now = int(time.time())
     with db:
         db.execute(
-            """INSERT INTO endpoints(site,origin,path,method,type,flags,hits,small,state,reason,changed)
-          VALUES(?,?, '/widget/status','POST','xmlhttprequest','[]',3,3,'block','fixture',?)""",
-            (p.hostname, url, now),
+            """INSERT INTO endpoints(site,origin,path,method,type,flags,hits,small,state,reason,changed,valid_until)
+          VALUES(?,?, '/widget/status','POST','xmlhttprequest','[]',3,3,'block','fixture',?,?)""",
+            (p.hostname, url, now, now + 86400),
         )
     action("state")
     page.call("Page.navigate", {"url": url + "/broken"})
@@ -387,7 +391,8 @@ def test(w, page, port, scratch, profile):
         "SELECT task,model,result,receipt FROM decision_calls ORDER BY id"
     ).fetchall()
     for task in ("请求分类", "误拦诊断"):
-        assert any(row[0] == task and row[1] == "gpt-6-luna" and row[3] for row in calls), calls
+        assert any(row[0] == task and row[1] == MODELS[provider] and row[3] for row in calls), calls
+    assert {row[1] for row in calls} == {MODELS[provider]}
     print("PASS API receipts for both decisions", [(r[0], r[1], r[2]) for r in calls], flush=True)
     assert not any("SYNTHETIC_PRIVATE_VALUE" in str(r) for r in db.iterdump())
     print(
@@ -490,16 +495,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "--browser", required=True, type=Path, help="Chrome for Testing executable, version 145+"
     )
+    parser.add_argument("--provider", choices=tuple(MODELS), default="openai")
     args = parser.parse_args()
-    if subprocess.run(
-        [
-            "/bin/sh",
-            str(APP / "host/with-environment.sh"),
-            "/bin/sh",
-            "-c",
-            'test -n "$OPENAI_API_KEY"',
-        ]
-    ).returncode:
-        parser.error("Set OPENAI_API_KEY for the two live decisions.")
+    check = ["/bin/sh", str(APP / "host/with-environment.sh"), args.provider, "--check"]
+    if subprocess.run(check, check=False).returncode:
+        parser.error(f"Set {KEYS[args.provider]} for the live decisions.")
     with tempfile.TemporaryDirectory(prefix="tracequiet-smoke-") as scratch:
-        run(APP, args.browser, Path(scratch))
+        run(APP, args.browser, Path(scratch), args.provider)

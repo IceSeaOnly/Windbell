@@ -1,10 +1,10 @@
 # 风铃 · Windbell
 
-**简体中文** · [English](README.en.md)　[安装](#安装) · [隐私与数据](#隐私与数据) · [处理误拦](#处理误拦) · [开发与测试](#开发与测试)
+**简体中文** · [English](README.en.md)　[安装](#安装) · [选择模型](#选择决策服务) · [隐私与数据](#隐私与数据) · [处理误拦](#处理误拦) · [开发与测试](#开发与测试)
 
 风铃是一款面向 macOS 的 Chrome 隐私扩展。它在浏览器里拦截已知广告和追踪请求，也能借助可选的 AI 学习，逐站识别自建的行为统计、会话回放和诊断上报接口。
 
-**已知规则立即生效，云端学习默认关闭。** 开启学习后，新接口先完成请求。风铃在后台分析脱敏特征，自动应用判定结果。后续命中由 Chrome 本地处理，网页无需等待模型。
+**已知规则立即生效，云端学习默认关闭。** 开启学习后，可以选择 OpenAI 或 TypeSafe AI。新接口先完成请求，风铃在后台分析脱敏特征，自动应用判定结果。后续命中由 Chrome 本地处理，网页无需等待模型。
 
 ![风铃桌面看板与 Chrome 弹窗。左侧为过去一小时的拦截趋势，右侧为当前页面近两分钟的拦截数和暂停入口。](docs/images/overview.png)
 
@@ -32,21 +32,37 @@
 
 关掉桌面窗口后，点 macOS 菜单栏的风铃图标即可重新打开。退出桌面程序后，Chrome 仍会执行规则，并按需启动本地服务。
 
-### 开启 AI 学习（可选）
+### 选择决策服务
 
-1. 在本机登录环境中配置 `OPENAI_API_KEY`。已有配置可以直接复用。用下方命令检查风铃的登录环境能否读到密钥，输出仅包含检测结果。
+打开菜单栏的风铃，进入 **「模型设置」→「服务商」**。只使用预置规则时无需密钥。开启 AI 功能只需配置所选服务的环境变量，风铃不会要求在应用里输入密钥。
 
-   ```bash
-   /bin/zsh -lc 'if [[ -n "$OPENAI_API_KEY" ]]; then echo OK; else echo MISSING; fi'
-   ```
+| 服务商 | 决策模型 | 本机环境变量 | 接口 |
+| --- | --- | --- | --- |
+| OpenAI（默认） | `gpt-6-luna` | `OPENAI_API_KEY` | [Decisions](https://developers.openai.com/api/docs/guides/decisions) |
+| TypeSafe AI | `jev-1.16.0` | `TYPESAFE_API_KEY` | [System One](https://docs.typesafe.ai/api/system-one) |
 
-2. 在「模型设置」中点击 **「用合成样本验证连接」**。收到决策结果后，开启 **「自主学习与异常诊断」**。自测、分类和诊断都会使用你自己的 OpenAI API 账户，可能产生费用。
-3. 按需开启「向模型提供脱敏接口上下文」。此选项会增加发往模型的字段，具体范围见[隐私与数据](#隐私与数据)。
+1. 在本机登录环境中配置对应变量。风铃先读取进程环境，找不到时再从登录 zsh 读取。已有配置可以直接复用。
+2. 选择服务商，确认变量旁显示「已检测到」。点击 **「用合成样本验证连接」**，检查返回的模型名。自测只使用内置的虚构样本。
+3. 开启 **「自主学习与异常诊断」**。可按需开启「向模型提供脱敏接口上下文」，发送的字段见[隐私与数据](#隐私与数据)。自测、分类和诊断可能产生 API 费用。
+
+**切换会立即生效。** 若学习已开启，待处理和新增的样本会按当前脱敏设置发给新服务商。若只想测试另一个模型，请先关闭学习。风铃不会在出错时自动切换服务，已有决定继续按原到期时间使用。旧版升级默认保留 OpenAI。
 
 <details>
-<summary>查看模型设置和 15 天缓存选项</summary>
+<summary>检查登录环境中的密钥是否可用</summary>
 
-<p align="center"><img src="docs/images/settings.png" width="610" alt="模型设置。自主学习已开启，额外接口上下文已关闭，新决策有效期为 15 天。"></p>
+在工程目录运行下列命令。只输出检测状态，密钥的有效性和模型权限请通过应用内自测确认。
+
+```bash
+/bin/sh host/with-environment.sh openai --check && echo OK || echo MISSING
+/bin/sh host/with-environment.sh typesafe --check && echo OK || echo MISSING
+```
+
+</details>
+
+<details>
+<summary>查看 TypeSafe AI 连接验证和 15 天缓存设置</summary>
+
+<p align="center"><img src="docs/images/settings.png" width="660" alt="模型设置中已选择 TypeSafe AI。已检测到环境变量，合成样本收到 Jev 1.16 的决策结果。"></p>
 
 </details>
 
@@ -58,14 +74,16 @@
 
 1. **浏览器先执行规则。** 预置规则和已学会的规则由 Chrome Manifest V3 的 `declarativeNetRequest` 执行。未知请求在成功返回后进入观察，首次上报可能已经送达。
 2. **本地筛选与合并。** 扩展合并同一站点、目标来源、路径、方法和资源类型的样本。`204` 或已知不超过 128 字节的响应计入小响应。观测到超过 4 KiB 的响应时，风铃会筛除该候选。单个短响应不足以认定追踪。
-3. **后台分类。** 开启云端学习后，Python 主机每批提交最多 12 个候选。OpenAI Decisions API 的 `gpt-6-luna` 返回用途，本地代码据此生成精确路径规则、保留业务请求或继续观察。[分类实现](host/model.py) · [规则生成](extension/features.js)
+3. **后台分类。** Python 主机将每批最多 12 个候选交给所选模型。两种模型都判断用途，风铃在本地生成精确路径规则、保留业务请求或继续观察。「模型决策」会显示实际调用的模型名。[分类实现](host/model.py) · [规则生成](extension/features.js)
 4. **复用决定。** 拦截、保留、观察和大响应筛除默认缓存 **15 天**，新决定可设为 1–365 天。到期的拦截规则在下次命中时复评，复评期间继续生效。其他结果到期后从下次成功响应重新采样。
+
+**Jev 如何处理不确定性**　风铃固定使用 [Jev 1.16](https://docs.typesafe.ai/models)。只有当模型首选类别属于可选上报，且行为统计、广告、会话回放和诊断四类的概率之和达到 90% 时，才生成拦截规则。低于此门槛的疑似上报继续观察。误拦诊断会独立评估每条候选，按概率从高到低选择最多 3 条达到 60% 的规则临时试放行。这些门槛是风铃的策略，实际准确率因网站而异。
 
 规则覆盖同一匹配范围内的所有查询串和请求正文变体。如果多个业务动作共用一条路径，可能发生误拦。动态路径、加密载荷和 WebSocket 消息也会限制识别效果。
 
 ## 隐私与数据
 
-| 使用方式 | 本机处理 | 发往 OpenAI |
+| 使用方式 | 本机处理 | 发往所选服务商 |
 | --- | --- | --- |
 | 默认模式 | 执行规则，记录候选特征和拦截事件 | 自动学习关闭。手动连接自测只提交内置的合成样本 |
 | 开启自主学习 | 计算请求特征、归并样本、缓存决定 | 样本编号、同主机标记、方法、资源类型、大小类别、次数、固定词表中的字段类别及同接收端统计 |
@@ -78,7 +96,7 @@
 {"saved": "*", "items": [{"id": "*", "title": "*"}]}
 ```
 
-云端输入排除 Cookie、认证头、查询参数值、原始请求与响应正文、页面正文和截图。**主机名、路径和字段名本身仍可能透露业务信息**，请按需开启额外上下文。[脱敏实现](host/store.py) · [模型接口](https://developers.openai.com/api/docs/guides/decisions)
+模型输入排除网站 Cookie、网站认证头、查询参数值、原始请求与响应正文、页面正文和截图。**主机名、路径和字段名本身仍可能透露业务信息**，请按需开启额外上下文。两家服务使用同一套[本地脱敏逻辑](host/store.py)。密钥只用于向所选服务商认证，扩展和 SQLite 均不保存密钥。云端数据保留方式取决于相应服务商和账户配置。
 
 - 扩展需要 HTTP 和 HTTPS 站点访问权限来观察请求、提取响应结构和执行规则。诊断时才统计页面结构。无痕模式已禁用。[权限清单](extension/manifest.json)
 - Chrome 通过 Native Messaging 按需启动 Python 进程。Chrome 存储规则、例外和待发送批次，站点、接口路径、命中记录和决策回执保存在本机 SQLite 中。
@@ -122,12 +140,13 @@ python3 -m unittest discover -s tests -v
 <details>
 <summary>运行 Chrome for Testing 端到端测试（会调用真实模型）</summary>
 
-准备 Chrome for Testing 145+，将下方路径换成本机的可执行文件路径。测试会创建临时浏览器配置、SQLite 数据库和回环测试站点，使用合成请求验证埋点拦截、自动保存、暂停恢复、误拦诊断和离线规则。
+准备 Chrome for Testing 145+，将下方路径换成本机的可执行文件路径。示例测试 TypeSafe AI，测试 OpenAI 时将 `--provider typesafe` 改为 `--provider openai`。测试会创建临时浏览器配置、SQLite 数据库和回环测试站点，使用合成请求验证埋点拦截、自动保存、暂停恢复、误拦诊断和离线规则。
 
 ```bash
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt websocket-client
-.venv/bin/python tests/browser_smoke.py --browser "/path/to/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+.venv/bin/python tests/browser_smoke.py --provider typesafe \
+  --browser "/path/to/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
 ```
 
 </details>
@@ -136,7 +155,7 @@ python3 -m venv .venv
 
 - **更新**　在工程目录运行 `git pull --ff-only` 和 `bash ./安装.command`，再到 `chrome://extensions` 重新加载风铃。若桌面程序正在运行，从菜单栏退出后重新打开。
 - **本地服务未就绪**　核对加载的扩展目录和注册文件 `~/Library/Application Support/Google/Chrome/NativeMessagingHosts/local.tracequiet.host.json`。清单中的 `key` 是固定扩展 ID 使用的公开密钥，安装器会据此注册允许的扩展来源。[Chrome 文档](https://developer.chrome.com/docs/extensions/reference/manifest/key)
-- **云端学习暂缓**　在「模型决策」中查看调用结果和重试原因。服务恢复前，已有规则继续工作。
+- **云端学习暂缓**　在「模型决策」查看模型名和重试原因。遇到 HTTP 429 时，检查所选账户的额度和速率限制。风铃会延迟重试，已有规则继续工作。
 - **卸载**　在 Chrome 中移除风铃，退出菜单栏程序，再移除上述注册文件。如需清除本地历史和设置，删除 `~/Library/Application Support/TraceQuiet`。
 
 ## 许可证

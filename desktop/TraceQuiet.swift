@@ -8,21 +8,30 @@ private let root = URL(
   fileURLWithPath: ProcessInfo.processInfo.environment["TRACEQUIET_DATA"] ?? NSHomeDirectory()
     + "/Library/Application Support/TraceQuiet")
 private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+enum DecisionProvider: String, CaseIterable {
+  case openai, typesafe
+  var title: String { self == .openai ? "OpenAI" : "TypeSafe AI" }
+  var model: String { self == .openai ? "gpt-6-luna" : "jev-1.16.0" }
+  var key: String { self == .openai ? "OPENAI_API_KEY" : "TYPESAFE_API_KEY" }
+  var endpoint: String {
+    self == .openai ? "api.openai.com/v1/decisions" : "api.typesafe.ai/v1/systemone"
+  }
+}
+
 // Both GUI checks use the same credential environment as the native host.
-private func localCheck(_ test: Bool) -> (Bool, String) {
-  let sibling = Bundle.main.bundleURL.deletingLastPathComponent()
-  let app = FileManager.default.fileExists(atPath: sibling.appendingPathComponent("host/native.py").path)
-    ? sibling : root.appendingPathComponent("app")
+private func localCheck(_ test: Bool, provider: DecisionProvider) -> String {
+  let app = root.appendingPathComponent("app")
   let process = Process()
   if test {
-    process.executableURL = app.deletingLastPathComponent().appendingPathComponent(
-      "runtime/bin/python")
-    process.arguments = ["-B", app.appendingPathComponent("host/native.py").path, "--self-test"]
+    process.executableURL = root.appendingPathComponent("runtime/bin/python")
+    process.arguments = [
+      "-B", app.appendingPathComponent("host/native.py").path, "--self-test", provider.rawValue,
+    ]
   } else {
     process.executableURL = URL(fileURLWithPath: "/bin/sh")
     process.arguments = [
-      app.appendingPathComponent("host/with-environment.sh").path, "/bin/sh", "-c",
-      "test -n \"$OPENAI_API_KEY\"",
+      app.appendingPathComponent("host/with-environment.sh").path, provider.rawValue, "--check",
     ]
   }
   let output = Pipe()
@@ -33,12 +42,15 @@ private func localCheck(_ test: Bool) -> (Bool, String) {
     try process.run()
     let data = output.fileHandleForReading.readDataToEndOfFile()
     process.waitUntilExit()
-    if test, let result = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] {
-      if let model = result["model"] { return (true, "已收到 " + model + " 的决策结果") }
-      if let error = result["error"] { return (false, error) }
+    if test {
+      let result = (try? JSONSerialization.jsonObject(with: data)) as? [String: String]
+      if process.terminationStatus == 0, result?["model"] == provider.model {
+        return "已收到 " + provider.model + " 的决策结果"
+      }
+      return result?["error"] ?? "连接验证失败，请检查本地服务"
     }
-    return (process.terminationStatus == 0, process.terminationStatus == 0 ? "已检测到" : "未检测到")
-  } catch { return (false, "本地服务未安装或无法启动") }
+    return process.terminationStatus == 0 ? "已检测到" : "未检测到"
+  } catch { return "本地服务未安装或无法启动" }
 }
 
 private enum TrendRange: Int, CaseIterable {
@@ -176,6 +188,7 @@ final class History: ObservableObject {
   @Published var detailed = false
   @Published var cloud = false
   @Published var decisions = [[String]]()
+  @Published private(set) var provider: DecisionProvider? = .openai
   @Published var credential = "检测中"
   @Published var testing = false
   @Published var status = ""
@@ -202,11 +215,16 @@ final class History: ObservableObject {
       nil)
     detailed = query("SELECT value FROM config WHERE key='detailed'").first?.first == "1"
     cloud = query("SELECT value FROM config WHERE key='cloud'").first?.first == "1"
+    provider = storedProvider()
     ttlDays = min(
       365,
       max(1, Int(query("SELECT value FROM config WHERE key='ttlDays'").first?.first ?? "") ?? 15))
   }
   deinit { sqlite3_close(db) }
+  private func storedProvider() -> DecisionProvider? {
+    DecisionProvider(
+      rawValue: query("SELECT value FROM config WHERE key='provider'").first?.first ?? "openai")
+  }
   func query(_ sql: String) -> [[String]] {
     var stmt: OpaquePointer?
     guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
@@ -277,37 +295,61 @@ final class History: ObservableObject {
         "SELECT strftime('%m-%d %H:%M:%S',stamp,'unixepoch','localtime'),task,model,result,receipt FROM decision_calls ORDER BY id DESC LIMIT 100"
       )
     default:
+      let current = storedProvider()
+      if provider != current {
+        provider = current
+        check(false)
+      }
       status = query("SELECT value FROM config WHERE key='lastError'").first?.first ?? ""
     }
   }
   func check(_ test: Bool) {
+    guard let selected = provider else { return }
     if test {
       if testing { return }
       testing = true
+      status = ""
+    } else {
+      credential = "检测中"
     }
     Task {
-      let result = await Task.detached { localCheck(test) }.value
+      let result = await Task.detached { localCheck(test, provider: selected) }.value
       await MainActor.run {
+        if test { self.testing = false }
+        guard self.provider == selected else { return }
         if test {
-          self.testing = false
-          self.status = result.1
+          self.status = result
         } else {
-          self.credential = result.1
+          self.credential = result
         }
       }
     }
   }
-  func save() {
+  func save(provider selected: DecisionProvider? = nil) {
+    if let selected, selected == provider { return }
     guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
       status = "数据库忙，请重试"
       return
     }
     var committed = false
     defer { if !committed { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) } }
-    for (k, v) in [
+    var settings = [
       ("cloud", cloud ? "1" : "0"), ("detailed", detailed ? "1" : "0"),
       ("ttlDays", String(ttlDays)),
-    ] {
+    ]
+    if let selected {
+      // Do not invalidate cached decisions or carry one provider's outage across a switch.
+      settings = [("provider", selected.rawValue), ("providerEpoch", UUID().uuidString)]
+      let reset = """
+        DELETE FROM config WHERE key IN ('lastError','reviewRetryAt','reviewFailures');
+        UPDATE endpoints SET next=0 WHERE next>0;
+        """
+      guard sqlite3_exec(db, reset, nil, nil, nil) == SQLITE_OK else {
+        status = "无法切换，请检查本地服务是否已安装"
+        return
+      }
+    }
+    for (k, v) in settings {
       var stmt: OpaquePointer?
       guard
         sqlite3_prepare_v2(db, "INSERT OR REPLACE INTO config VALUES(?,?)", -1, &stmt, nil)
@@ -326,7 +368,17 @@ final class History: ObservableObject {
       }
     }
     committed = sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK
-    status = committed ? "设置已保存" : "保存失败"
+    guard committed else {
+      status = "保存失败"
+      return
+    }
+    if let selected {
+      provider = selected
+      status = "已切换至 " + selected.title
+      check(false)
+    } else {
+      status = "设置已保存"
+    }
   }
 }
 private let stateNames = [
@@ -346,6 +398,36 @@ struct ConsoleView: View {
   private var viewing: Bool { windowState == .key && scenePhase == .active }
   private var settings: some View {
     Form {
+      Section("决策服务") {
+        Picker(
+          "服务商",
+          selection: Binding(
+            get: { history.provider },
+            set: { if let next = $0 { history.save(provider: next) } })
+        ) {
+          if history.provider == nil { Text("请选择").tag(nil as DecisionProvider?) }
+          ForEach(DecisionProvider.allCases, id: \.self) { p in
+            Text(p.title).tag(Optional(p))
+          }
+        }
+        .pickerStyle(.segmented).disabled(history.testing)
+        if let provider = history.provider {
+          LabeledContent("决策模型", value: provider.model)
+          LabeledContent("调用接口", value: provider.endpoint)
+          LabeledContent(provider.key, value: history.credential)
+          HStack(spacing: 12) {
+            Button(history.testing ? "正在验证…" : "用合成样本验证连接") { history.check(true) }
+              .disabled(history.testing)
+            Text(history.status).font(.callout).fixedSize(horizontal: false, vertical: true)
+          }
+        }
+        Text(
+          history.cloud
+            ? "切换立即生效。待处理和新增的脱敏样本只发给所选服务商，已有决定继续使用。"
+            : "只从本机环境变量读取密钥。学习已关闭，验证连接仅发送合成样本。"
+        )
+        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+      }
       Section("自主学习") {
         Toggle("自主学习与异常诊断", isOn: $history.cloud).onChange(of: history.cloud) { _ in
           history.save()
@@ -353,6 +435,8 @@ struct ConsoleView: View {
         Toggle("向模型提供脱敏接口上下文", isOn: $history.detailed).onChange(of: history.detailed) { _ in
           history.save()
         }
+        Text("密钥来自本机环境变量。分类和诊断共用所选服务，连接失败时不会自动切换。")
+          .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         Text(
           history.detailed
             ? "模型可见接收端域名、脱敏路径、请求字段名和小型 JSON 响应结构。字段值统一替换为星号。"
@@ -365,15 +449,6 @@ struct ConsoleView: View {
           .onChange(of: history.ttlDays) { _ in history.save() }
         Text("已有决定沿用各自的到期时间。到期后再次遇到同一接口时复评。")
           .font(.caption).foregroundStyle(.secondary)
-      }
-      Section("连接") {
-        LabeledContent("决策模型", value: "gpt-6-luna")
-        LabeledContent("调用接口", value: "POST /v1/decisions")
-        LabeledContent("OPENAI_API_KEY", value: history.credential)
-        Text("请求分类和误拦诊断自动复用本机环境变量。每次成功调用可在“模型决策”查看结果。").font(.caption).foregroundStyle(.secondary)
-        Button(history.testing ? "正在验证…" : "用合成样本验证连接") { history.check(true) }
-          .disabled(history.testing)
-        Text(history.status).font(.callout)
       }
     }.formStyle(.grouped).onAppear { history.check(false) }
   }
@@ -493,7 +568,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let icon =
-      Bundle.main.url(forResource: "ChimeMark", withExtension: "png").flatMap { NSImage(contentsOf: $0) }
+      Bundle.main.url(forResource: "ChimeMark", withExtension: "png").flatMap {
+        NSImage(contentsOf: $0)
+      }
       ?? NSImage(systemSymbolName: "bell", accessibilityDescription: "风铃")
     icon?.size = NSSize(width: 18, height: 18)
     icon?.isTemplate = true
@@ -539,7 +616,7 @@ struct Desktop: App {
   }
 }
 if CommandLine.arguments.contains("--version") {
-  print("0.1.8")
+  print("0.2.0")
   exit(0)
 }
 Desktop.main()

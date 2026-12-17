@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from model import MODEL, DecisionFailure
+from model import KEYS, MODELS, DecisionFailure
 from store import ROOT, TRACK, BUSINESS, open_db, ingest, config, cloud_features, decision_ttl
 
 DIAGNOSTIC = set(
@@ -72,28 +72,52 @@ def learning_status(db):
     )
 
 
-def prepare(db):
-    if config(db, "cloud", "0") != "1":
-        raise ValueError("云端学习未开启")
+def prepare(db, rows, settings):
+    # Leave room for the questions within Jev's default context. Extra rows stay
+    # eligible for the next review instead of being dropped or partially redacted.
+    samples = []
+    size = 0
+    for row in rows:
+        sample = cloud_features(row, db, settings.get("detailed") == "1")
+        if settings["provider"] == "typesafe":
+            size += len(json.dumps(sample))
+            if samples and size > 24 * 1024:
+                break
+        samples.append(sample)
+    return samples
 
 
-def invoke(task, payload):
-    if os.environ.get("OPENAI_API_KEY"):
+def model_settings(db):
+    # Read disclosure level and recipient in one snapshot. Never take them from Chrome.
+    settings = dict(
+        db.execute(
+            "SELECT key,value FROM config WHERE key IN ('provider','providerEpoch','cloud','detailed')"
+        )
+    )
+    if settings.setdefault("provider", "openai") not in MODELS:
+        raise DecisionFailure("请在模型设置中选择有效的决策服务")
+    return settings
+
+
+def invoke(task, payload, provider):
+    if os.environ.get(KEYS[provider]):
         from model import invoke as run_decision
 
-        return run_decision(task, payload)
+        return run_decision(task, payload, provider)
     result = subprocess.run(
         [
             "/bin/sh",
             str(ENV_RUNNER),
+            provider,
             sys.executable,
             "-I",
             "-B",
             str(Path(__file__).with_name("model.py")),
         ],
-        input=json.dumps([task, payload]).encode(),
+        input=json.dumps([task, payload, provider]).encode(),
         capture_output=True,
         timeout=60,
+        check=False,
     )
     try:
         response = json.loads(result.stdout)
@@ -118,9 +142,12 @@ def audit(db, task, answer, summary):
     )
 
 
-def dispatch(db, msg):
+def dispatch(db, msg, *, expected_provider=None):
     op = msg["op"]
     if op == "selfTest":
+        provider = model_settings(db)["provider"]
+        if expected_provider is not None and provider != expected_provider:
+            raise DecisionFailure("决策服务已切换，请重新验证")
         answer = invoke(
             "classify",
             [
@@ -135,6 +162,7 @@ def dispatch(db, msg):
                     "path_terms": ["telemetry"],
                 }
             ],
+            provider,
         )
         with db:
             audit(db, "合成样本自测", answer, LABELS[answer["items"][0]["category"]])
@@ -157,8 +185,10 @@ def dispatch(db, msg):
             **learning_status(db),
         }
     if op == "review":
-        if config(db, "cloud", "0") != "1":
+        settings = model_settings(db)
+        if settings.get("cloud") != "1":
             return {"version": version(db), **learning_status(db)}
+        provider = settings["provider"]
         lock = open(ROOT / "review.lock", "a")
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -170,15 +200,21 @@ def dispatch(db, msg):
             rows = pending(db)
             if not rows:
                 return {"version": version(db), **learning_status(db)}
-            prepare(db)
-
-            detailed = config(db, "detailed", "0") == "1"
-            answer = invoke("classify", [cloud_features(r, db, detailed) for r in rows])
+            samples = prepare(db, rows, settings)
+            rows = rows[: len(samples)]
+            if model_settings(db) != settings:
+                return {"version": version(db), **learning_status(db)}
+            answer = invoke("classify", samples, provider)
             results = answer["items"]
             by_id = {d["id"]: d for d in results}
             if len(results) != len(rows) or set(by_id) != {r["id"] for r in rows}:
                 raise ValueError("模型返回的样本编号不完整")
             with db:
+                # Never hold a SQLite write lock during inference. A provider change
+                # must not install an old answer or restore its provider's cooldown.
+                db.execute("BEGIN IMMEDIATE")
+                if model_settings(db) != settings:
+                    return {"version": version(db), **learning_status(db)}
                 outcomes = {"block": 0, "keep": 0, "observe": 0}
                 cached = []
                 now = int(time.time())
@@ -193,7 +229,7 @@ def dispatch(db, msg):
                            WHERE id=? AND state=? AND flags=? AND valid_until=? AND refresh_due=?""",
                         (
                             action,
-                            "决策模型 · " + LABELS[d["category"]],
+                            answer["model"] + " · " + LABELS[d["category"]],
                             r["hits"],
                             now,
                             until,
@@ -235,6 +271,9 @@ def dispatch(db, msg):
             delay = max(issue.retry_after, min(3600, 120 * 2 ** (failures - 1)))
             retry_at = int(time.time()) + delay
             with db:
+                db.execute("BEGIN IMMEDIATE")
+                if model_settings(db) != settings:
+                    return {"version": version(db), **learning_status(db)}
                 db.executemany(
                     "UPDATE endpoints SET next=? WHERE id=?",
                     [(retry_at, r["id"]) for r in rows],
@@ -248,13 +287,19 @@ def dispatch(db, msg):
                     ],
                 )
                 audit(
-                    db, "请求分类延后", {"model": MODEL, "request_id": issue.request_id}, str(issue)
+                    db,
+                    "请求分类延后",
+                    {"model": MODELS[provider], "request_id": issue.request_id},
+                    str(issue),
                 )
             return {"version": version(db), "retry": True, **learning_status(db)}
         finally:
             lock.close()
     if op == "diagnose":
-        prepare(db)
+        settings = model_settings(db)
+        if settings.get("cloud") != "1":
+            raise ValueError("云端学习未开启")
+        provider = settings["provider"]
 
         c = [
             {
@@ -272,11 +317,14 @@ def dispatch(db, msg):
         }
         if not c:
             return {"rules": []}
-        answer = invoke("diagnose", {"dom": dom, "candidates": c})
+        answer = invoke("diagnose", {"dom": dom, "candidates": c}, provider)
         chosen = answer["rules"]
         ids = {x["rule"] for x in c}
         rules = [i for i in dict.fromkeys(chosen) if i in ids][:3]
         with db:
+            db.execute("BEGIN IMMEDIATE")
+            if model_settings(db) != settings:
+                raise DecisionFailure("模型设置已更改，请重新诊断")
             audit(
                 db,
                 "误拦诊断",
@@ -315,9 +363,10 @@ def main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--self-test"]:
+    if sys.argv[1:2] == ["--self-test"]:
         try:
-            print(json.dumps(dispatch(open_db(), {"op": "selfTest"})))
+            expected = sys.argv[2] if len(sys.argv) == 3 else None
+            print(json.dumps(dispatch(open_db(), {"op": "selfTest"}, expected_provider=expected)))
         except Exception as exc:
             print(
                 json.dumps(

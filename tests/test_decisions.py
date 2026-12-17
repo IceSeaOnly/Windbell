@@ -7,7 +7,7 @@ from types import SimpleNamespace as Answer
 
 HOST = Path(__file__).resolve().parents[1] / "host"
 sys.path.insert(0, str(HOST))
-from model import MODEL, questions_for, interpret, status_failure
+from model import MODEL, interpret, questions_for, status_failure
 
 
 def reply(*answers):
@@ -74,6 +74,7 @@ class DecisionTests(unittest.TestCase):
             script = [
                 "/bin/sh",
                 str(HOST / "with-environment.sh"),
+                "openai",
                 "/bin/sh",
                 "-c",
                 'test "$OPENAI_API_KEY" = synthetic-only && echo ok',
